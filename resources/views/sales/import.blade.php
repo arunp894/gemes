@@ -131,9 +131,11 @@
                             <tr><td><code>customer_name</code></td><td>Full name</td></tr>
                             <tr><td><code>channel_code</code></td><td>See <strong>Channels</strong> below</td></tr>
                             <tr><td><code>location_code</code></td><td>See <strong>Locations</strong> below</td></tr>
-                            <tr><td><code>sku</code></td><td>Must match Paces product SKU</td></tr>
+                            <tr><td><code>sku</code></td><td>Paces product SKU, or a lot code (e.g. <code>IM-007-022</code>) to sell that exact piece</td></tr>
                             <tr><td><code>qty</code></td><td>≥ 1</td></tr>
-                            <tr><td><code>unit_price_inr</code></td><td>INR — per unit, or <strong>per CT</strong> when CT is filled</td></tr>
+                            <tr><td><code>unit_price_inr</code></td><td>Optional. INR — per unit, or <strong>per CT</strong> when CT is filled</td></tr>
+                            <tr><td><code>tax_amount_inr</code></td><td>Optional. The line's <strong>tax amount</strong> in INR (col S) — used instead of tax_percent</td></tr>
+                            <tr><td><code>total_price_inr</code></td><td>Optional. The line's <strong>total price</strong> (col R) — use it when you have no unit price</td></tr>
                             <tr><td><code>carat_weight</code></td><td>CT sold — <strong>required for gemstones</strong> (col Q)</td></tr>
                         </tbody>
                     </table>
@@ -273,7 +275,7 @@
                             <td class="text-center">@{{ preview.groups[key].line_count }}</td>
                             <td>
                                 <div v-for="line in preview.groups[key].lines" class="small">
-                                    <code>@{{ line.sku }}</code> × @{{ line.qty }}<span v-if="line.ct"> · @{{ line.ct }} ct</span> @ ₹@{{ line.price }}<span v-if="line.ct">/ct</span>
+                                    <code>@{{ line.sku }}</code> × @{{ line.qty }}<span v-if="line.ct"> · @{{ line.ct }} ct</span> <template v-if="line.price"> @ ₹@{{ line.price }}<span v-if="line.ct">/ct</span></template><template v-else-if="line.total"> = ₹@{{ line.total }}</template>
                                 </div>
                             </td>
                             <td class="text-end">₹@{{ preview.groups[key].shipping || 0 }}</td>

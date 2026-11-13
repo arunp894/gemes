@@ -6,6 +6,7 @@ use App\Models\Channel;
 use App\Models\Customer;
 use App\Models\Location;
 use App\Models\Product;
+use App\Models\PurchaseProduct;
 use App\Models\Sale;
 use App\Models\SalePayment;
 use Illuminate\Support\Str;
@@ -28,15 +29,17 @@ use Throwable;
  *   E  location_code       required – must match Location::location_code
  *   F  external_ref        optional – dedup key (eBay Sales Record #)
  *   G  external_order_id   optional
- *   H  shipping_charge     optional – put on FIRST line of order only
+ *   H  shipping_charge     optional – summed across the rows of one sale
  *   I  note                optional
  *   J  payment_method      optional – defaults to bank_transfer
- *   K  sku                 required – must match Product::sku exactly
+ *   K  sku                 required – Product::sku, or a purchase lot code (e.g. IM-007-022) to sell that exact piece
  *   L  qty                 required ≥ 1
- *   M  unit_price_inr      required ≥ 0
+ *   M  unit_price_inr      optional ≥ 0 – rate per CT (or per unit); leave blank when R has the total
  *   N  tax_percent         optional – defaults to 0
  *   O  discount_percent    optional – defaults to 0
  *   P  line_note           optional
+ *   S  tax_amount_inr      optional ≥ 0 – the line's tax in INR; wins over tax_percent (N) when filled
+ *   R  total_price_inr     optional ≥ 0 – the line's total price (before tax/discount). Give M or R; if both, R wins.
  *   Q  carat_weight (CT)   required for weighed gemstones, blank otherwise.
  *                          Total CT sold on this line (not per piece).
  *                          When filled, column M is the RATE PER CT and the
@@ -47,7 +50,7 @@ use Throwable;
  *   Rows become a single Sale when they share:
  *     1. same channel_code + external_ref (if external_ref non-empty)
  *     2. same sale_date + customer_email  (if email present, no ext_ref)
- *     3. fallback: each row is its own standalone order
+ *     3. fallback: same sale_date + customer_name + channel + location -> one sale
  *
  * ── Stock flow ───────────────────────────────────────────────────────
  *   SaleService::create() is called with status=posted which triggers
@@ -80,6 +83,8 @@ class SaleImportService
     private const COL_DISCOUNT   = 14;
     private const COL_LINE_NOTE  = 15;
     private const COL_CT         = 16;
+    private const COL_TOTAL      = 17;
+    private const COL_TAX_AMT    = 18;
 
     public function __construct(
         private SaleService  $saleService,
@@ -215,7 +220,7 @@ class SaleImportService
 
         foreach ($sheet->getRowIterator(5) as $row) {
             $cells = [];
-            foreach ($row->getCellIterator('A', 'Q') as $cell) {
+            foreach ($row->getCellIterator('A', 'S') as $cell) {
                 $cells[] = trim((string) ($cell->getFormattedValue() ?? ''));
             }
             if (array_filter($cells) === []) {
@@ -242,7 +247,7 @@ class SaleImportService
             if (array_filter($cells) === []) {
                 continue;
             }
-            while (count($cells) < 17) {
+            while (count($cells) < 19) {
                 $cells[] = '';
             }
             $rows[] = $cells;
@@ -258,7 +263,8 @@ class SaleImportService
 
     /**
      * Group rows into orders.
-     * Priority: external_ref → date+email → standalone row.
+     * Priority: external_ref → date+email → date+customer name (same channel + location).
+     * Rows with nothing else in common are never split: one customer on one day = one sale.
      */
     private function groupRows(array $rows): array
     {
@@ -270,14 +276,14 @@ class SaleImportService
             $email   = strtolower(trim($row[self::COL_CUST_EMAIL] ?? ''));
             $name    = strtolower(trim($row[self::COL_CUST_NAME]  ?? ''));
             $channel = strtolower(trim($row[self::COL_CHANNEL]    ?? ''));
+            $loc     = strtolower(trim($row[self::COL_LOCATION]   ?? ''));
 
             if ($extRef !== '') {
                 $key = "ext:{$channel}:{$extRef}";
             } elseif ($email !== '') {
                 $key = "date_email:{$date}:{$email}:{$channel}";
             } else {
-                // Each row becomes its own order (no grouping signal)
-                $key = "row:{$rowIndex}:{$date}:{$name}";
+                $key = "date_name:{$date}:{$name}:{$channel}:{$loc}";
             }
 
             $groups[$key][] = array_merge($row, ['_row_index' => $rowIndex + 5]);
@@ -307,9 +313,11 @@ class SaleImportService
         $locationCode = strtoupper(trim($first[self::COL_LOCATION]  ?? ''));
         $extRef       = trim($first[self::COL_EXT_REF]    ?? '');
         $extOrder     = trim($first[self::COL_EXT_ORDER]  ?? '');
-        $shipping     = (float) str_replace(',', '', $first[self::COL_SHIPPING] ?? '0');
-        $note         = trim($first[self::COL_NOTE]       ?? '');
-        $payMethod    = strtolower(trim($first[self::COL_PAY_METHOD] ?? '')) ?: 'bank_transfer';
+        // One sale per group: shipping is the SUM over its rows, the note and payment method are the
+        // first ones given. Line tax and discount are summed by SaleService from the lines themselves.
+        $shipping     = round(array_sum(array_map(fn ($r) => (float) str_replace(',', '', $r[self::COL_SHIPPING] ?? '0'), $rows)), 2);
+        $note         = collect($rows)->map(fn ($r) => trim($r[self::COL_NOTE] ?? ''))->filter()->unique()->implode(' | ');
+        $payMethod    = strtolower(trim(collect($rows)->map(fn ($r) => trim($r[self::COL_PAY_METHOD] ?? ''))->first(fn ($v) => $v !== '') ?? '')) ?: 'bank_transfer';
 
         // Validate date
         if ($date === '' || strtotime($date) === false) {
@@ -364,7 +372,10 @@ class SaleImportService
             $rowNum   = $row['_row_index'];
             $sku      = trim($row[self::COL_SKU]        ?? '');
             $qty      = (int)   ($row[self::COL_QTY]    ?? 0);
-            $price    = (float) str_replace(',', '', $row[self::COL_PRICE]    ?? '0');
+            $priceRaw = str_replace(',', '', trim($row[self::COL_PRICE] ?? ''));
+            $totalRaw = str_replace(',', '', trim($row[self::COL_TOTAL] ?? ''));
+            $taxAmtRaw = str_replace(',', '', trim($row[self::COL_TAX_AMT] ?? ''));
+            $price    = (float) $priceRaw;
             $taxPct   = (float) ($row[self::COL_TAX]      ?? 0);
             $discPct  = (float) ($row[self::COL_DISCOUNT] ?? 0);
             $lineNote = trim($row[self::COL_LINE_NOTE]  ?? '');
@@ -375,9 +386,16 @@ class SaleImportService
                 continue;
             }
 
+            // The sku column may hold a product SKU or a purchase lot code. A lot code
+            // identifies one exact piece, so the line is pinned to it (no FIFO guess).
+            $pp      = null;
             $product = Product::where('sku', $sku)->whereNull('deleted_at')->first();
             if (! $product) {
-                $errors[] = "Row {$rowNum}: SKU \"{$sku}\" not found in Paces products.";
+                $pp      = PurchaseProduct::where('lot_code', $sku)->whereNull('deleted_at')->first();
+                $product = $pp?->resolved_product;
+            }
+            if (! $product) {
+                $errors[] = "Row {$rowNum}: SKU or lot code \"{$sku}\" not found in Paces products.";
                 continue;
             }
 
@@ -386,8 +404,20 @@ class SaleImportService
                 continue;
             }
 
+            if ($priceRaw === '' && $totalRaw === '') {
+                $errors[] = "Row {$rowNum}: enter unit_price_inr or total_price_inr.";
+                continue;
+            }
+            if ($totalRaw !== '' && (! is_numeric($totalRaw) || (float) $totalRaw < 0)) {
+                $errors[] = "Row {$rowNum}: total_price_inr \"{$totalRaw}\" must be a number of 0 or more.";
+                continue;
+            }
             if ($price < 0) {
                 $errors[] = "Row {$rowNum}: unit_price_inr cannot be negative (got {$price}).";
+                continue;
+            }
+            if ($taxAmtRaw !== '' && (! is_numeric($taxAmtRaw) || (float) $taxAmtRaw < 0)) {
+                $errors[] = "Row {$rowNum}: tax_amount_inr \"{$taxAmtRaw}\" must be a number of 0 or more.";
                 continue;
             }
 
@@ -397,7 +427,7 @@ class SaleImportService
             // so the seller must say how much CT this line consumes.
             // Without it the stock OUT books qty only and the CT ledger
             // (and sale_lines.carat_weight) silently never moves.
-            $weighed = $product->purchaseProduct?->carat_weight !== null;
+            $weighed = ($pp ?? $product->purchaseProduct)?->carat_weight !== null;
             $ct      = null;
 
             if ($ctRaw !== '') {
@@ -411,7 +441,7 @@ class SaleImportService
                 }
                 $ct = round((float) $ctRaw, 3);
             } elseif ($weighed) {
-                $left = $this->stock->remainingCaratForProductGlobal($product->id);
+                $left = $pp ? $this->stock->remainingCaratForPieceGlobal($pp->id) : $this->stock->remainingCaratForProductGlobal($product->id);
                 $errors[] = "Row {$rowNum}: carat_weight (CT) is required for SKU \"{$sku}\" (remaining {$left} ct).";
                 continue;
             }
@@ -419,16 +449,23 @@ class SaleImportService
             // Weighed line: unit_price_inr is a per-ct rate and the line
             // total is CT x rate. SaleService totals qty x unit_price, so
             // send the per-piece equivalent (6dp, same as the terminal).
-            $unitPrice = $ct !== null ? round($ct * $price / $qty, 6) : $price;
+            // A total price (column R) wins over a rate: the line total is exactly that,
+            // so the per-piece equivalent is total / qty.
+            if ($totalRaw !== '') {
+                $unitPrice = round((float) $totalRaw / $qty, 6);
+            } else {
+                $unitPrice = $ct !== null ? round($ct * $price / $qty, 6) : $price;
+            }
 
             $lines[] = [
                 'product_id'          => $product->id,
-                'purchase_product_id' => null,  // FIFO allocation in StockService
+                'purchase_product_id' => $pp?->id,  // null = FIFO allocation in StockService
                 'barcode'             => null,
                 'qty'                 => $qty,
                 'carat_weight'        => $ct,
                 'unit_price'          => $unitPrice,
                 'tax_percent'         => $taxPct,
+                'tax_amount'          => $taxAmtRaw !== '' ? round((float) $taxAmtRaw, 2) : null,  // wins over tax_percent
                 'discount_percent'    => $discPct,
                 'notes'               => $lineNote ?: null,
             ];
@@ -437,7 +474,14 @@ class SaleImportService
         // Aggregate CT per product across the order so two lines on the
         // same SKU can't together overdraw what the first one alone passed.
         $ctByProduct = [];
+        $qtyByPiece = $ctByPiece = [];
         foreach ($lines as $l) {
+            if ($l['purchase_product_id']) {
+                $pid = $l['purchase_product_id'];
+                $qtyByPiece[$pid] = ($qtyByPiece[$pid] ?? 0) + $l['qty'];
+                $ctByPiece[$pid]  = ($ctByPiece[$pid] ?? 0) + (float) $l['carat_weight'];
+                continue;
+            }
             if ($l['carat_weight'] !== null) {
                 $ctByProduct[$l['product_id']] = ($ctByProduct[$l['product_id']] ?? 0) + $l['carat_weight'];
             }
@@ -447,6 +491,19 @@ class SaleImportService
             if ($left + 0.0005 < $needed) {
                 $sku = Product::whereKey($productId)->value('sku');
                 $errors[] = "SKU \"{$sku}\": insufficient CT — order needs {$needed} ct, remaining {$left} ct.";
+            }
+        }
+
+        // Lines pinned to a lot code: the exact piece must cover the qty and CT.
+        foreach ($qtyByPiece as $pid => $needQty) {
+            $have = $this->stock->onHandForPieceGlobal((int) $pid);
+            $lot  = PurchaseProduct::whereKey($pid)->value('lot_code');
+            if ($have < $needQty) {
+                $errors[] = "Lot \"{$lot}\": order needs {$needQty} pcs, only {$have} on hand.";
+            }
+            $leftCt = $this->stock->remainingCaratForPieceGlobal((int) $pid);
+            if ($ctByPiece[$pid] > 0 && $leftCt + 0.0005 < $ctByPiece[$pid]) {
+                $errors[] = "Lot \"{$lot}\": insufficient CT — order needs {$ctByPiece[$pid]} ct, remaining {$leftCt} ct.";
             }
         }
 
@@ -504,6 +561,7 @@ class SaleImportService
                 'sku'   => $r[self::COL_SKU]   ?? '',
                 'qty'   => $r[self::COL_QTY]   ?? '',
                 'price' => $r[self::COL_PRICE]  ?? '',
+                'total' => $r[self::COL_TOTAL]  ?? '',
                 'ct'    => $r[self::COL_CT]     ?? '',
             ], $rows),
             'has_errors'     => ! empty($errors),
@@ -562,7 +620,7 @@ class SaleImportService
             $gross    = $l['qty'] * $l['unit_price'];
             $disc     = round($gross * ($l['discount_percent'] / 100), 2);
             $taxable  = $gross - $disc;
-            $taxAmt   = round($taxable * ($l['tax_percent'] / 100), 2);
+            $taxAmt   = isset($l['tax_amount']) ? (float) $l['tax_amount'] : round($taxable * ($l['tax_percent'] / 100), 2);
             $subtotal += $gross;
             $discount += $disc;
             $tax      += $taxAmt;

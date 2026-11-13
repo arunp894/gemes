@@ -416,6 +416,12 @@ class SaleService
             $discountAmount = round($gross * $discountPercent / 100, 2);
             $taxableBase    = $gross - $discountAmount;
             $taxAmount      = round($taxableBase * $taxPercent / 100, 2);
+            // An explicit tax amount (e.g. from the sales import) wins over the percent; the percent
+            // is then derived from it so the line still shows a rate.
+            if (isset($row['tax_amount']) && $row['tax_amount'] !== '') {
+                $taxAmount  = round(max(0, (float) $row['tax_amount']), 2);
+                $taxPercent = $taxableBase > 0 ? min(999.99, round($taxAmount / $taxableBase * 100, 2)) : 0.0;
+            }
             $total          = round($taxableBase + $taxAmount, 2);
 
             $costPrice         = 0.0;

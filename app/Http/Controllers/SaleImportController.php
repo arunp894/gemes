@@ -253,11 +253,13 @@ class SaleImportController extends Controller
             ['payment_method',    18, false, 'bank_transfer',        'Pick from dropdown: ' . implode(' / ', $payCodes)],
             ['sku',               18, true,  '18924-WES',            'Product SKU (Custom Label on eBay)'],
             ['qty',                8, true,  '1',                    'Quantity sold'],
-            ['unit_price_inr',    18, true,  '98.00',                'INR. If CT (col Q) is filled this is the RATE PER CT; otherwise price per unit'],
+            ['unit_price_inr',    18, false, '98.00',                'OPTIONAL. INR. If CT (col Q) is filled this is the RATE PER CT; otherwise price per unit. Leave blank if you fill total_price_inr'],
             ['tax_percent',       14, false, '0',                    'Tax % on this line (default 0)'],
             ['discount_percent',  18, false, '0',                    'Discount % on this line (default 0)'],
             ['line_note',         28, false, 'IGI certified',        'Notes for this product line'],
             ['carat_weight',      16, false, '2.09',                 'CT sold on this line (total, not per piece). REQUIRED for gemstones; blank for non-weighed items'],
+            ['total_price_inr',   18, false, '',                     'OPTIONAL. Total price of this line in INR (before tax/discount). Use when you have no unit price; wins if both are filled'],
+            ['tax_amount_inr',    16, false, '',                     'OPTIONAL. Tax amount of this line in INR. Use instead of tax_percent; wins if both are filled'],
         ];
 
         $totalCols = count($cols);
@@ -320,10 +322,10 @@ class SaleImportController extends Controller
 
         // ── Rows 5-8: example data ──
         $examples = [
-            [$d1, 'John Smith',    'john@example.com',  $ch1, $loc1, '15487', '28-12345', '223.68', 'Via DHL',  'bank_transfer', '18924-WES', '1', '98.00',  '0', '0', '',              '2.09'],
-            [$d1, 'John Smith',    'john@example.com',  $ch1, $loc1, '15487', '28-12345', '',       '',         '',              '27399-ROS', '1', '2335.68','0', '0', 'IGI certified', ''],
-            [$d2, 'Priya Sharma',  'priya@example.com', $ch2, $loc2, '',      '',         '0',      '',         'cash',          'GEM-00142', '2', '120.00', '0', '5', 'Bulk discount', '6.50'],
-            [$d3, 'Walk-in',       '',                  $ch2, $loc2, '',      '',         '0',      '',         'cash',          'TAN-00089', '1', '8900.00','3', '0', '',              ''],
+            [$d1, 'John Smith',    'john@example.com',  $ch1, $loc1, '15487', '28-12345', '223.68', 'Via DHL',  'bank_transfer', '18924-WES', '1', '98.00',  '0', '0', '',              '2.09', '', ''],
+            [$d1, 'John Smith',    'john@example.com',  $ch1, $loc1, '15487', '28-12345', '',       '',         '',              '27399-ROS', '1', '2335.68','0', '0', 'IGI certified', '',     '', ''],
+            [$d2, 'Priya Sharma',  'priya@example.com', $ch2, $loc2, '',      '',         '0',      '',         'cash',          'GEM-00142', '2', '120.00', '0', '5', 'Bulk discount', '6.50', '', ''],
+            [$d3, 'Walk-in',       '',                  $ch2, $loc2, '',      '',         '0',      '',         'cash',          'TAN-00089', '1', '',       '0', '0', 'Total price only', '', '8900.00', '267.00'],
         ];
 
         foreach ($examples as $ri => $vals) {
@@ -370,7 +372,7 @@ class SaleImportController extends Controller
             ['hdr',  'How to use this template',        '',                                                                              $navyHex],
             ['body', 'Step 1', 'Fill the "Import Template" sheet. Keep header rows 1–4. Start data from row 5.',                         null],
             ['body', 'Step 2', 'Each row = one product line. Repeat order fields (date, customer, channel…) on every line of the same order.', null],
-            ['body', 'Step 3', 'Lines are grouped by external_ref (or by date + email when external_ref is blank).',                     null],
+            ['body', 'Step 3', 'Rows become ONE sale when they share external_ref; otherwise the same date + email; otherwise the same date + customer_name + channel + location. Tax and discount are summed on the sale.',                     null],
             ['body', 'Step 4', 'Upload the file at  Sales → Import  in the Paces admin. The "Lists" sheet shows every valid channel, location and payment method.',                                               null],
             ['body', 'Step 5', 'Review the preview table, check errors, then click Confirm Import.',                                     null],
             ['gap',  '',       '',                                                                                                        null],
@@ -382,15 +384,17 @@ class SaleImportController extends Controller
             ['body', 'location_code',     'Required. Pick from the dropdown. Valid today: ' . $locText . '.',null],
             ['body', 'external_ref',      'Optional. eBay Sales Record # or other platform reference. Used for duplicate detection.',    null],
             ['body', 'external_order_id', 'Optional. eBay Order ID.',                                                                   null],
-            ['body', 'shipping_charge',   'Optional. Total shipping for the order in INR. Put only on the FIRST line.',                  null],
+            ['body', 'shipping_charge',   'Optional. Shipping in INR. If several rows of one sale have a value, they are added together.',                  null],
             ['body', 'note',              'Optional. Order-level note.',                                                                 null],
             ['body', 'payment_method',    'Optional. Defaults to bank_transfer. Values: ' . $payText . '.',null],
             ['gap',  '',       '',                                                                                                        null],
             ['hdr',  'Line-level fields (one per product)',  '',                                                                         $blueHex],
             ['body', 'sku',               'Required. Must exactly match your product SKU in Paces.',                                     null],
             ['body', 'qty',               'Required. Quantity sold. Must be ≥ 1.',                                                       null],
-            ['body', 'unit_price_inr',    'Required. INR. If carat_weight is filled this is the RATE PER CT (line total = CT × rate, same as the Sales Terminal). If carat_weight is blank it is the price per unit (total = qty × price).', null],
+            ['body', 'total_price_inr',   'Optional, column R. The total price of the line in INR (before tax/discount). Use it when you do not have a unit price; if both are filled the total wins. Give unit_price_inr OR total_price_inr.', null],
+            ['body', 'unit_price_inr',    'Optional (if total_price_inr is filled). INR. If carat_weight is filled this is the RATE PER CT (line total = CT × rate, same as the Sales Terminal). If carat_weight is blank it is the price per unit (total = qty × price).', null],
             ['body', 'tax_percent',       'Optional. Tax % on this line. Default 0.',                                                    null],
+            ['body', 'tax_amount_inr',    'Optional, column S. The tax of this line in INR. Use it instead of tax_percent when you have the tax as an amount; if both are filled the amount wins.', null],
             ['body', 'discount_percent',  'Optional. Discount % on this line. Default 0.',                                              null],
             ['body', 'line_note',         'Optional. Notes for this specific product line.',                                             null],
             ['body', 'carat_weight (CT)', 'Column Q. Required for gemstones (weighed products): the total CT sold on this line, not per piece, up to the remaining CT. Leave blank for non-weighed items. Without it the CT ledger would not be reduced.', null],
@@ -401,7 +405,7 @@ class SaleImportController extends Controller
             ['body', 'Customer lookup',  'Match order: exact email → exact name → create new walk-in customer.',                         null],
             ['body', 'Currency',         'All prices must be in INR. If your eBay export shows USD, use the SOLD FOR  (INR) column.',    null],
             ['body', 'CT example',       'Qty 1, carat_weight 2.09, unit_price_inr 98.00  →  line total ₹204.82 (2.09 ct × ₹98/ct).',      null],
-            ['body', 'Multi-line orders','All rows sharing the same external_ref are imported as ONE sale with multiple lines.',          null],
+            ['body', 'Multi-line orders','All rows of the same sale (see Step 3) are imported as ONE sale with multiple lines. If one row has an error the whole sale is skipped.',          null],
         ];
 
         $row = 2;
