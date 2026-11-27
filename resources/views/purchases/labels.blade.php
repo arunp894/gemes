@@ -358,30 +358,62 @@
             return line + '  Pcs: ' + item.qty;
         }
 
+        function tsplClip(value, max) {
+            value = String(value == null ? '' : value);
+            return value.length > max ? value.slice(0, max) : value;
+        }
+
+        // Barcode label: title / barcode WITH its human-readable lot code /
+        // bottom line. Canvas is ~360x104 dots, so the barcode is kept to
+        // 30 dots high to leave room for the readable text under it before
+        // the bottom line at y=90. Module width drops 2 -> 1 for long lot
+        // codes (Code 128 = 11 dots/char + start/check/stop) so the bars
+        // can't run off the 45mm edge.
         function buildTsplBarcodeLabel(item) {
+            var lot = String(item.lot_code || '');
+            var narrow = (11 * (lot.length + 2) + 13) * 2 <= 330 ? 2 : 1;
             return [
                 'SIZE 45 mm, 13 mm',
                 'GAP 2 mm, 0 mm',
                 'DIRECTION 1',
                 'CLS',
-                'TEXT 16,8,"2",0,1,1,"' + tsplEscape(item.title) + '"',
-                'BARCODE 16,30,"128",40,0,0,2,2,"' + tsplEscape(item.lot_code) + '"',
-                'TEXT 16,90,"1",0,1,1,"' + tsplEscape(tsplBottomLine(item)) + '"',
+                'TEXT 16,6,"2",0,1,1,"' + tsplEscape(tsplClip(item.title, 28)) + '"',
+                'BARCODE 16,28,"128",30,1,0,' + narrow + ',' + narrow + ',"' + tsplEscape(lot) + '"',
+                'TEXT 16,90,"1",0,1,1,"' + tsplEscape(tsplClip(tsplBottomLine(item), 42)) + '"',
                 'PRINT 1,1',
             ].join('\r\n');
         }
 
+        // QR label: QR on the left using the full label height, text in a
+        // column on the right. The cell size is picked from the URL length
+        // so the whole symbol always fits in ~88 dots (an unconditional
+        // 3-dot cell on a ~50-char URL was 87-99 dots starting at y=25 and
+        // ran off the 104-dot label). Capacities are QR byte-mode, ECC L.
+        function tsplQrCell(value) {
+            var caps = [17, 32, 53, 78, 106, 134, 154, 192];
+            var v = 1;
+            while (v < caps.length && String(value).length > caps[v - 1]) v++;
+            var modules = 17 + 4 * v;
+            return Math.max(2, Math.min(4, Math.floor(88 / modules)));
+        }
+
         function buildTsplQrLabel(item) {
-            return [
+            var url = item.product_url || item.lot_code;
+            var cell = tsplQrCell(url);
+            var lines = [
                 'SIZE 45 mm, 13 mm',
                 'GAP 2 mm, 0 mm',
                 'DIRECTION 1',
                 'CLS',
-                'TEXT 16,8,"2",0,1,1,"' + tsplEscape(item.title) + '"',
-                'QRCODE 140,25,L,3,A,0,"' + tsplEscape(item.product_url || item.lot_code) + '"',
-                'TEXT 16,90,"1",0,1,1,"' + tsplEscape(tsplBottomLine(item)) + '"',
-                'PRINT 1,1',
-            ].join('\r\n');
+                'QRCODE 8,8,L,' + cell + ',A,0,"' + tsplEscape(url) + '"',
+                'TEXT 108,8,"2",0,1,1,"' + tsplEscape(tsplClip(item.title, 20)) + '"',
+                'TEXT 108,38,"1",0,1,1,"' + tsplEscape(tsplClip(item.carat ? (item.price_code + ' - ' + item.carat) : item.price_code, 31)) + '"',
+            ];
+            var info = (item.selling_price_code ? item.selling_price_code + '  ' : '') + 'Pcs: ' + item.qty;
+            lines.push('TEXT 108,58,"1",0,1,1,"' + tsplEscape(tsplClip(info, 31)) + '"');
+            lines.push('TEXT 108,82,"1",0,1,1,"' + tsplEscape(tsplClip(item.lot_code, 31)) + '"');
+            lines.push('PRINT 1,1');
+            return lines.join('\r\n');
         }
 
         function tscStatus(message, isError) {
