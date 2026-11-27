@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Setting;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\Log;
 
 /**
  * Application Settings Service
@@ -33,9 +34,16 @@ class SettingService
      */
     public function all(): array
     {
-        return Cache::remember(self::CACHE_KEY, self::CACHE_TTL, function () {
-            return Setting::allFlat();
-        });
+        try {
+            return Cache::remember(self::CACHE_KEY, self::CACHE_TTL, function () {
+                return Setting::allFlat();
+            });
+        } catch (\Throwable $e) {
+            // Cache or settings table not ready (e.g. first `php artisan migrate`).
+            // Fall back to defaults and don't cache the empty result.
+            Log::warning('SettingService: settings unavailable, using defaults. ' . $e->getMessage());
+            return [];
+        }
     }
 
     /**
